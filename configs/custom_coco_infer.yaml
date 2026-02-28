@@ -1,0 +1,124 @@
+random_seed: 444
+
+
+dataset:
+  type: &dataset_type 'CUSTOM_COCO'
+  root_dir: '/home/omega/Downloads/TPZproj/dump_for_annot'
+  images_dir: '/home/omega/Downloads/TPZproj/dump_for_annot/images'
+  coco_json: '/home/omega/Downloads/TPZproj/dump_for_annot/annotations/annotations_most_recent_revised.json'
+  train_split: 'val'
+  test_split: 'val'
+  batch_size: 4
+
+  # Keep MonoDETR preprocessing consistent with KITTI setup.
+  resolution: [1280, 384]
+  downsample: 32
+  max_objs: 50
+  num_classes: 3
+  class_name: ['Pedestrian', 'Car', 'Cyclist']
+  meanshape: False
+
+  # Fallback intrinsics if per-image P2 is absent in COCO "images" entries.
+  default_fx: 1000.0
+  default_fy: 1000.0
+  default_cx: null
+  default_cy: null
+
+  # Optional: compute a stronger global P2 from homography/GPS calibration payload.
+  use_calibration_homography: False
+  calibration_json: ''
+  prefer_computed_homography: True
+
+
+model_name: 'monodetr'
+model:
+  num_classes: 3
+  return_intermediate_dec: True
+  device: 'cuda'
+
+  backbone: 'resnet50'
+  train_backbone: True
+  num_feature_levels: 4
+  dilation: False
+  position_embedding: 'sine'
+  masks: False
+
+  mode: LID
+  num_depth_bins: 80
+  depth_min: 1e-3
+  depth_max: 60.0
+
+  with_box_refine: True
+  two_stage: False
+  use_dab: False
+  use_dn: False
+  two_stage_dino: False
+  init_box: False
+  enc_layers: 3
+  dec_layers: 3
+  hidden_dim: 256
+  dim_feedforward: 256
+  dropout: 0.1
+  nheads: 8
+  num_queries: 50
+  enc_n_points: 4
+  dec_n_points: 4
+  scalar: 5
+  label_noise_scale: 0.2
+  box_noise_scale: 0.4
+  num_patterns: 0
+  aux_loss: True
+
+  cls_loss_coef: 2
+  focal_alpha: 0.25
+  bbox_loss_coef: 5
+  giou_loss_coef: 2
+  3dcenter_loss_coef: 10
+  dim_loss_coef: 1
+  angle_loss_coef: 1
+  depth_loss_coef: 1
+  depth_map_loss_coef: 1
+
+  set_cost_class: 2
+  set_cost_bbox: 5
+  set_cost_giou: 2
+  set_cost_3dcenter: 10
+
+
+optimizer:
+  type: 'adamw'
+  lr: 0.0002
+  weight_decay: 0.0001
+
+
+lr_scheduler:
+  type: 'step'
+  warmup: False
+  decay_rate: 0.1
+  decay_list: [125, 165]
+
+
+trainer:
+  max_epoch: 1
+  gpu_ids: '0'
+  save_frequency: 1
+  save_path: 'outputs/'
+  save_all: False
+  use_dn: False
+  scalar: 5
+  label_noise_scale: 0.2
+  box_noise_scale: 0.4
+  num_patterns: 0
+
+
+tester:
+  type: *dataset_type
+  mode: single
+  checkpoint: 1
+  threshold: 0.2
+  topk: 50
+
+inference:
+  checkpoint_path: '/home/omega/Downloads/monodetr/models/checkpoint_best_2.pth'
+  output_dir: '/home/omega/Downloads/TPZproj/dump_for_annot/monodetr_outputs'
+  score_threshold: 0.2
