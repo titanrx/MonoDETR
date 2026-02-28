@@ -1,10 +1,10 @@
 import os
 import sys
 import cv2
+import json
 import yaml
 import torch
 import argparse
-import numpy as np
 from tqdm import tqdm
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -42,14 +42,30 @@ def write_prediction_txt(path, preds, class_names):
             f.write("\n")
 
 
+class NoneLogger:
+    def info(self, *args, **kwargs):
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description='Run MonoDETR inference on custom COCO-style dataset.')
     parser.add_argument('--config', default='configs/custom_coco_infer.yaml', help='Path to YAML config')
     parser.add_argument('--checkpoint', default=None, help='Override checkpoint path')
     parser.add_argument('--output_dir', default=None, help='Override output directory')
+    parser.add_argument('--use_calibration_homography', action='store_true',
+                        help='Use calibration JSON homography/GPS points to estimate global P2')
+    parser.add_argument('--calibration_json', default=None,
+                        help='Path to calibration JSON payload with points/H matrices')
     args = parser.parse_args()
 
-    cfg = yaml.load(open(args.config, 'r'), Loader=yaml.Loader)
+    with open(args.config, 'r') as f:
+        cfg = yaml.load(f, Loader=yaml.Loader)
+
+    if args.use_calibration_homography:
+        cfg['dataset']['use_calibration_homography'] = True
+    if args.calibration_json is not None:
+        cfg['dataset']['calibration_json'] = args.calibration_json
+
     ckpt = args.checkpoint or cfg['inference']['checkpoint_path']
     output_dir = args.output_dir or cfg['inference']['output_dir']
 
@@ -61,6 +77,10 @@ def main():
 
     _, test_loader = build_dataloader(cfg['dataset'])
     dataset = test_loader.dataset
+
+    # Persist effective calibration mode/parameters used.
+    with open(os.path.join(output_dir, 'calibration_used.json'), 'w') as f:
+        json.dump(getattr(dataset, 'calibration_info', {'method': 'unknown'}), f, indent=2)
 
     model, _ = build_model(cfg['model'])
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -112,11 +132,7 @@ def main():
 
     print(f'Inference done. Labels: {txt_dir}')
     print(f'Inference done. Overlays: {vis_dir}')
-
-
-class NoneLogger:
-    def info(self, *args, **kwargs):
-        pass
+    print(f'Calibration info: {os.path.join(output_dir, "calibration_used.json")}')
 
 
 if __name__ == '__main__':

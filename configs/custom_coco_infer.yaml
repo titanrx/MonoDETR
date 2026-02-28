@@ -24,6 +24,11 @@ dataset:
   default_cx: null
   default_cy: null
 
+  # Optional: compute a stronger global P2 from homography/GPS calibration payload.
+  use_calibration_homography: False
+  calibration_json: ''
+  prefer_computed_homography: True
+
 
 model_name: 'monodetr'
 model:

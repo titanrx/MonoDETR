@@ -10,6 +10,130 @@ from lib.datasets.kitti.kitti_utils import get_affine_transform
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 
+def _ll_to_local_enu_m(lat, lon, lat0, lon0):
+    """Approximate WGS84 lat/lon -> local ENU meters around (lat0, lon0)."""
+    lat = np.asarray(lat, dtype=np.float64)
+    lon = np.asarray(lon, dtype=np.float64)
+    lat0 = float(lat0)
+    lon0 = float(lon0)
+
+    meters_per_deg_lat = 111132.92
+    meters_per_deg_lon = 111412.84 * np.cos(np.deg2rad(lat0))
+    east = (lon - lon0) * meters_per_deg_lon
+    north = (lat - lat0) * meters_per_deg_lat
+    return east.astype(np.float64), north.astype(np.float64)
+
+
+def _normalize_h(H):
+    H = np.asarray(H, dtype=np.float64)
+    if abs(H[2, 2]) > 1e-9:
+        H = H / H[2, 2]
+    return H
+
+
+def _estimate_focal_from_homography(H, cx, cy, f_min=200.0, f_max=8000.0, num=400):
+    """Estimate focal length by minimizing planar homography metric constraints.
+
+    Assumes square pixels, zero skew, known principal point.
+    """
+    H = _normalize_h(H)
+    h1 = H[:, 0]
+    h2 = H[:, 1]
+
+    # Log-space search for robustness.
+    fs = np.exp(np.linspace(np.log(f_min), np.log(f_max), int(num)))
+    best_f = float(fs[0])
+    best_e = float('inf')
+
+    for f in fs:
+        K = np.array([[f, 0.0, cx],
+                      [0.0, f, cy],
+                      [0.0, 0.0, 1.0]], dtype=np.float64)
+        K_inv = np.linalg.inv(K)
+        v1 = K_inv @ h1
+        v2 = K_inv @ h2
+        e_ortho = float(np.dot(v1, v2))
+        e_norm = float(np.linalg.norm(v1) - np.linalg.norm(v2))
+        e = e_ortho * e_ortho + e_norm * e_norm
+        if e < best_e:
+            best_e = e
+            best_f = float(f)
+
+    return best_f, best_e
+
+
+def _p2_from_planar_homography(H_world_to_img, image_w, image_h, cx=None, cy=None):
+    """Recover a plausible camera matrix P from plane homography H = K [r1 r2 t]."""
+    H = _normalize_h(H_world_to_img)
+    cx = float(image_w) / 2.0 if cx is None else float(cx)
+    cy = float(image_h) / 2.0 if cy is None else float(cy)
+
+    f, fit_err = _estimate_focal_from_homography(H, cx=cx, cy=cy)
+    K = np.array([[f, 0.0, cx],
+                  [0.0, f, cy],
+                  [0.0, 0.0, 1.0]], dtype=np.float64)
+    K_inv = np.linalg.inv(K)
+
+    h1 = H[:, 0]
+    h2 = H[:, 1]
+    h3 = H[:, 2]
+
+    lam1 = 1.0 / max(np.linalg.norm(K_inv @ h1), 1e-9)
+    lam2 = 1.0 / max(np.linalg.norm(K_inv @ h2), 1e-9)
+    lam = 0.5 * (lam1 + lam2)
+
+    r1 = lam * (K_inv @ h1)
+    r2 = lam * (K_inv @ h2)
+    r3 = np.cross(r1, r2)
+    R_approx = np.stack([r1, r2, r3], axis=1)
+    U, _, Vt = np.linalg.svd(R_approx)
+    R = U @ Vt
+    if np.linalg.det(R) < 0:
+        R[:, 2] *= -1.0
+
+    t = lam * (K_inv @ h3)
+
+    Rt = np.concatenate([R, t.reshape(3, 1)], axis=1)
+    P = K @ Rt
+
+    calib_info = {
+        'method': 'homography_to_p2',
+        'focal_px': float(f),
+        'fit_error': float(fit_err),
+        'cx': float(cx),
+        'cy': float(cy),
+    }
+    return P.astype(np.float32), calib_info
+
+
+def _homography_from_gps_points(points, lat0=None, lon0=None):
+    """Estimate H(world->img) from correspondences using local ENU from GPS points."""
+    pts = points or []
+    if len(pts) < 4:
+        return None
+
+    if lat0 is None or lon0 is None:
+        lat0 = float(pts[0]['gps_ll'][0])
+        lon0 = float(pts[0]['gps_ll'][1])
+
+    gps = np.array([p['gps_ll'] for p in pts], dtype=np.float64)
+    img = np.array([p['img_xy'] for p in pts], dtype=np.float64)
+
+    east, north = _ll_to_local_enu_m(gps[:, 0], gps[:, 1], lat0=lat0, lon0=lon0)
+    world = np.stack([east, north], axis=1).astype(np.float64)
+
+    # DLT via OpenCV if available.
+    try:
+        import cv2
+        H, _ = cv2.findHomography(world, img, method=cv2.RANSAC)
+    except Exception:
+        H = None
+
+    if H is None:
+        return None
+    return _normalize_h(H)
+
+
 class SimpleCalibration:
     """Minimal calibration adapter used by decode_helper."""
 
@@ -75,6 +199,16 @@ class CustomCOCODataset(data.Dataset):
         self.default_cx = cfg.get('default_cx', None)
         self.default_cy = cfg.get('default_cy', None)
 
+        # Optional homography-based calibration path.
+        self.use_calibration_homography = bool(cfg.get('use_calibration_homography', False))
+        self.calibration_json = cfg.get('calibration_json', None)
+        self.prefer_computed_h = bool(cfg.get('prefer_computed_homography', True))
+
+        self.homography_p2 = None
+        self.calibration_info = {'method': 'default_p2'}
+        if self.use_calibration_homography and self.calibration_json:
+            self.homography_p2, self.calibration_info = self._build_p2_from_calibration_json(self.calibration_json)
+
     def __len__(self):
         return len(self.images)
 
@@ -90,11 +224,56 @@ class CustomCOCODataset(data.Dataset):
                          [0.0, self.default_fy, cy, 0.0],
                          [0.0, 0.0, 1.0, 0.0]], dtype=np.float32)
 
+    def _build_p2_from_calibration_json(self, path):
+        with open(path, 'r') as f:
+            d = json.load(f)
+
+        # Use source resolution if available.
+        if self.images:
+            w = int(self.images[0].get('width', self.resolution[0]))
+            h = int(self.images[0].get('height', self.resolution[1]))
+        else:
+            w, h = int(self.resolution[0]), int(self.resolution[1])
+
+        computed = d.get('computed', {})
+        H = None
+        source = None
+
+        if self.prefer_computed_h and 'H_world_to_img' in computed:
+            H = np.asarray(computed['H_world_to_img'], dtype=np.float64)
+            source = 'computed.H_world_to_img'
+        elif self.prefer_computed_h and 'H_world_to_img_rowmajor' in computed:
+            H = np.asarray(computed['H_world_to_img_rowmajor'], dtype=np.float64).reshape(3, 3)
+            source = 'computed.H_world_to_img_rowmajor'
+
+        if H is None:
+            pts = d.get('points', [])
+            lat0 = computed.get('lat0', None)
+            lon0 = computed.get('lon0', None)
+            H = _homography_from_gps_points(pts, lat0=lat0, lon0=lon0)
+            source = 'points.gps_ll+img_xy'
+
+        if H is None:
+            p2 = self._build_default_p2(w, h)
+            return p2, {'method': 'default_p2', 'reason': 'failed_to_estimate_homography'}
+
+        cx = float(self.default_cx) if self.default_cx is not None else float(w) / 2.0
+        cy = float(self.default_cy) if self.default_cy is not None else float(h) / 2.0
+        p2, info = _p2_from_planar_homography(H, image_w=w, image_h=h, cx=cx, cy=cy)
+        info['source'] = source
+        return p2, info
+
     def _get_p2(self, image_info):
         if 'P2' in image_info and len(image_info['P2']) == 12:
+            self.calibration_info = {'method': 'image_embedded_p2'}
             return np.array(image_info['P2'], dtype=np.float32).reshape(3, 4)
+
+        if self.homography_p2 is not None:
+            return self.homography_p2.astype(np.float32)
+
         w = int(image_info.get('width', self.resolution[0]))
         h = int(image_info.get('height', self.resolution[1]))
+        self.calibration_info = {'method': 'default_p2'}
         return self._build_default_p2(w, h)
 
     def get_calib(self, img_id):
